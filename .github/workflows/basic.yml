@@ -1,0 +1,222 @@
+name: LR17 - Secure OTA Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  TOOLCHAIN: arm-gnu-toolchain-13.2.rel1-x86_64-arm-none-eabi
+  FIRMWARE_VERSION: "1.0.0"
+
+jobs:
+  build:
+    name: STM32F103 Firmware Build
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache ARM GCC
+        id: cache-toolchain
+        uses: actions/cache@v4
+        with:
+          path: .toolchain
+          key: arm-gcc-13.2-rel1-linux-x64-v2
+
+      - name: Install ARM GCC
+        if: steps.cache-toolchain.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p .toolchain
+
+          wget -q --show-progress \
+            "https://developer.arm.com/-/media/Files/downloads/gnu/13.2.rel1/binrel/${TOOLCHAIN}.tar.xz" \
+            -O "$RUNNER_TEMP/arm-gcc.tar.xz"
+
+          tar -xf "$RUNNER_TEMP/arm-gcc.tar.xz" \
+            --strip-components=1 \
+            -C .toolchain
+
+      - name: Configure ARM GCC
+        run: |
+          echo "$GITHUB_WORKSPACE/.toolchain/bin" >> "$GITHUB_PATH"
+
+          echo "Checking compiler location:"
+          ls -l "$GITHUB_WORKSPACE/.toolchain/bin/arm-none-eabi-gcc"
+
+          test -x "$GITHUB_WORKSPACE/.toolchain/bin/arm-none-eabi-gcc"
+
+      - name: Check toolchain version
+        run: |
+          which arm-none-eabi-gcc
+          arm-none-eabi-gcc --version
+          arm-none-eabi-objcopy --version
+          arm-none-eabi-gcc -dumpmachine
+
+      - name: Download CMSIS
+        run: |
+          mkdir -p third_party
+
+          git clone --depth 1 --branch v5.4.0_cm3 \
+            https://github.com/STMicroelectronics/cmsis-core.git \
+            third_party/cmsis-core
+
+          git clone --depth 1 --branch v4.3.3 \
+            https://github.com/STMicroelectronics/cmsis-device-f1.git \
+            third_party/cmsis-device-f1
+
+      - name: Build firmware
+        run: |
+          make clean
+          /usr/bin/time -p make all
+
+      - name: Verify firmware
+        run: |
+          test -s build/firmware.elf
+          test -s build/firmware.bin
+          test -s build/firmware.hex
+          test -s build/firmware.map
+
+          echo "=== Firmware files ==="
+          ls -lh build/firmware.*
+
+          echo "=== BIN file type ==="
+          file build/firmware.bin
+
+          echo "=== ELF file type ==="
+          file build/firmware.elf
+
+          echo "=== ELF header ==="
+          arm-none-eabi-readelf -h build/firmware.elf
+
+          echo "=== ARM attributes ==="
+          arm-none-eabi-readelf -A build/firmware.elf
+
+          echo "=== Firmware size ==="
+          arm-none-eabi-size build/firmware.elf
+
+          echo "=== Section sizes ==="
+          arm-none-eabi-size -A build/firmware.elf
+
+          echo "=== BIN size in bytes ==="
+          wc -c build/firmware.bin
+
+          echo "=== HEX file preview ==="
+          head -n 5 build/firmware.hex
+
+          echo "Firmware verification completed successfully"
+
+      - name: Generate firmware metadata
+        run: |
+          {
+            echo "Version: $FIRMWARE_VERSION"
+            echo "Target: STM32F103C8"
+            echo "Architecture: ARM Cortex-M3"
+            echo "Commit: $GITHUB_SHA"
+            echo "Build time: $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+            echo "Toolchain cache: ${{ steps.cache-toolchain.outputs.cache-hit }}"
+          } > build/version.txt
+
+          cat build/version.txt
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: stm32f103-firmware-${{ github.sha }}
+          path: |
+            build/firmware.bin
+            build/firmware.hex
+            build/firmware.elf
+            build/firmware.map
+            build/version.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Prepare OTA package
+        run: |
+          mkdir -p artifacts
+
+          mapfile -t FILES < <(
+            find . -type f -name firmware.bin \
+              -not -path './.git/*' \
+              -not -path './.toolchain/*' \
+              -not -path './artifacts/*'
+          )
+
+          if [ "${#FILES[@]}" -ne 1 ]; then
+            echo "ERROR: Expected exactly one firmware.bin"
+            printf '%s\n' "${FILES[@]}"
+            exit 1
+          fi
+
+          cp "${FILES[0]}" artifacts/firmware.bin
+
+          test -s artifacts/firmware.bin
+
+          ls -lh artifacts/
+
+      - name: Generate SHA256 checksum
+        run: |
+          cd artifacts
+
+          sha256sum firmware.bin > firmware.sha256
+
+          echo "Firmware SHA256:"
+          cat firmware.sha256
+
+      - name: Generate OTA manifest
+        run: |
+          python3 scripts/ota.py create artifacts
+
+      - name: Verify OTA package
+        run: |
+          cd artifacts
+          sha256sum -c firmware.sha256
+          cd ..
+
+          python3 scripts/ota.py verify artifacts
+
+      - name: Upload OTA artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: stm32-ota-package
+          path: |
+            artifacts/firmware.bin
+            artifacts/firmware.sha256
+            artifacts/manifest.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            artifacts/firmware.bin \
+            artifacts/firmware.sha256 \
+            artifacts/manifest.json \
+            --verify-tag \
+            --title "STM32F103 OTA $GITHUB_REF_NAME" \
+            --notes "STM32F103 Blue Pill OTA firmware with SHA256 checksum."
+
+      - name: Download and verify published OTA
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p ota-check
+
+          gh release download "$GITHUB_REF_NAME" \
+            --pattern firmware.bin \
+            --pattern firmware.sha256 \
+            --pattern manifest.json \
+            --dir ota-check
+
+          cd ota-check
+          sha256sum -c firmware.sha256
+          cd ..
+
+          python3 scripts/ota.py verify ota-check

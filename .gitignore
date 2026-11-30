@@ -221,3 +221,25 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Downloaded dependencies
+third_party/
+.toolchain/
+
+# IDE files
+.idea/
+.vscode/
+cmake-build-*/
+
+# macOS
+.DS_Store
+
+# Temporary files
+*.o
+*.elf
+*.bin
+*.hex
+*.map
+
+artifacts/
+ota-check/
